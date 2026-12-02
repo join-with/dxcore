@@ -208,6 +208,27 @@ defmodule DxCore.Core.SchedulerDeadlineTest do
     assert_receive {:run_stopped, ^run_id, :failed, true}, 3_000
   end
 
+  # #19926: a task lost with the run's last agent goes back to the frontier.
+  # With nobody left to take it, it is not work that earns a later window.
+  defp lost_task_run(graph, present) do
+    {pid, run_id} =
+      start(graph,
+        deadline_at: in_ms(300),
+        hard_stop_at: in_ms(5_000),
+        context: %{
+          on_run_stopped: {StopSink, :stopped, [self()]},
+          on_deadline_reached:
+            {Extender, :reached, [self(), {:extend, in_ms(3_000), in_ms(9_000)}]},
+          agent_lister: fn _ -> present end
+        }
+      )
+
+    {:ok, task} = Scheduler.request_task(pid, "agent-1")
+    :ok = Scheduler.release_agent(pid, "agent-1")
+    assert MapSet.member?(Scheduler.status(pid).frontier, task.task_id)
+    run_id
+  end
+
   describe "on_deadline_reached (#16724)" do
     test "a run with work left goes on to the later times instead of draining", %{graph: graph} do
       # The later deadline sits seconds past the old hard stop, so a slow
@@ -323,6 +344,36 @@ defmodule DxCore.Core.SchedulerDeadlineTest do
       Process.sleep(300)
       refute_received {:run_stopped, ^run_id, _, _}
       assert {:ok, _task} = Scheduler.request_task(pid, "agent-1")
+    end
+
+    test "a task lost with the last agent drains the run at its deadline", %{graph: graph} do
+      run_id = lost_task_run(graph, [])
+      assert_receive {:run_stopped, ^run_id, :drained, true}, 1_500
+      refute_received {:deadline_asked, ^run_id}
+    end
+
+    test "a task lost while another agent is connected still moves the run", %{graph: graph} do
+      run_id = lost_task_run(graph, [%DxCore.Core.AgentInfo{agent_id: "agent-2"}])
+      assert_receive {:deadline_asked, ^run_id}, 1_500
+      refute_received {:run_stopped, ^run_id, _, _}
+    end
+
+    test "a run no agent has joined yet still moves, its agents may be starting",
+         %{graph: graph} do
+      {_pid, run_id} =
+        start(graph,
+          deadline_at: in_ms(100),
+          hard_stop_at: in_ms(5_000),
+          context: %{
+            on_run_stopped: {StopSink, :stopped, [self()]},
+            on_deadline_reached:
+              {Extender, :reached, [self(), {:extend, in_ms(3_000), in_ms(9_000)}]},
+            agent_lister: fn _ -> [] end
+          }
+        )
+
+      assert_receive {:deadline_asked, ^run_id}, 1_000
+      refute_received {:run_stopped, ^run_id, _, _}
     end
 
     test "a finished run's hook is never asked", %{graph: graph} do

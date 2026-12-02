@@ -412,7 +412,9 @@ defmodule DxCore.Core.Scheduler do
       # Agents `LeaveRule` released (`request_task/4` with `may_leave: true`).
       # In memory only: a restarted scheduler forgets them, and they are
       # already gone or marked leaving in the coordinator's presence list.
-      leaving: MapSet.new()
+      leaving: MapSet.new(),
+      # Whether any agent has taken a task of this run (see has_work?/1).
+      agent_seen: false
     }
 
     # The persisted state is loaded in handle_continue, which runs before any
@@ -489,7 +491,8 @@ defmodule DxCore.Core.Scheduler do
         failed_fast: failed_fast_from_results(results, state.failure_strategy),
         # A scheduler rebuilt from persisted progress assumes topology has
         # already settled; a fresh submit has none and uses the live timer.
-        topology_settled: results != [] or restored != []
+        topology_settled: results != [] or restored != [],
+        agent_seen: loaded_results != [] or restored != []
     }
 
     hold_leases(state, restored)
@@ -713,7 +716,8 @@ defmodule DxCore.Core.Scheduler do
           state
           | tasks: Map.put(state.tasks, task_id, updated_task),
             agents: Map.put(state.agents, agent_id, task_id),
-            frontier: MapSet.delete(state.frontier, task_id)
+            frontier: MapSet.delete(state.frontier, task_id),
+            agent_seen: true
         }
 
         notify_plugin_task_assigned(state, updated_task, agent_info)
@@ -848,18 +852,33 @@ defmodule DxCore.Core.Scheduler do
       :drain
   end
 
-  # Ready work, or a running task still within its limit (the context's
-  # `:task_limit_seconds`, 180 by default): a run held up by one task that is
-  # past its limit is not moved to a longer window for it.
+  # Ready work some agent may still take, or a running task still within its
+  # limit (the context's `:task_limit_seconds`, 180 by default): a run held up
+  # by one task that is past its limit is not moved to a longer window for it.
   defp has_work?(state) do
     limit_ms = Map.get(state.context, :task_limit_seconds, 180) * 1000
     now = DateTime.utc_now()
 
-    MapSet.size(state.frontier) > 0 or
+    (MapSet.size(state.frontier) > 0 and ready_work_has_taker?(state)) or
       Enum.any?(state.tasks, fn {_id, t} ->
         t.status == :running and
           (t.started_at == nil or DateTime.diff(now, t.started_at, :millisecond) <= limit_ms)
       end)
+  end
+
+  # Ready tasks are work only while an agent may still take them: one is
+  # connected and not leaving, a dropped one's lease is held for its return,
+  # or no agent has taken a task yet (the run's agents may still be starting).
+  # A task lost with the run's last agent goes back to the frontier with
+  # nobody left to run it; counting it would move the run to a later window
+  # that it would sit out to the hard stop. Without an `:agent_lister` the
+  # agents are unknown, and ready tasks count.
+  defp ready_work_has_taker?(state) do
+    not Map.has_key?(state.context, :agent_lister) or not state.agent_seen or
+      map_size(state.held_leases) > 0 or
+      state
+      |> DxCore.Core.Scheduler.TopologyEvaluator.list_agents()
+      |> Enum.any?(&(not MapSet.member?(state.leaving, &1.agent_id)))
   end
 
   defp cancel_timer(ref) when is_reference(ref), do: Process.cancel_timer(ref)
