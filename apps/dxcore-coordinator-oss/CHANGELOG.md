@@ -1,5 +1,12 @@
 # @repo/dxcore-coordinator-oss
 
+## 0.7.2
+
+### Patch Changes
+
+- Updated dependencies [a7afd32]
+  - @repo/dxcore-core@0.16.2
+
 ## 0.7.1
 
 ### Patch Changes

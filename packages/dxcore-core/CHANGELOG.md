@@ -1,5 +1,11 @@
 # @repo/dxcore-core
 
+## 0.16.2
+
+### Patch Changes
+
+- a7afd32: A task lost with the run's last agent no longer moves the run to the long window: at the deadline, ready tasks count as work only while an agent may still take them.
+
 ## 0.16.1
 
 ### Patch Changes
