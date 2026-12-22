@@ -1,5 +1,11 @@
 # @repo/dxcore-agents-cli
 
+## 0.12.2
+
+### Patch Changes
+
+- 7a93c3f: An agent whose channel crashed and could not rejoin now retries the join and exits after the reconnect window, instead of waiting idle until the job's time limit; a dispatcher's run timeout keeps counting while its channel retries the join.
+
 ## 0.12.1
 
 ### Patch Changes
