@@ -519,10 +519,56 @@ defmodule DxCore.Agents.CLI.DispatcherTest do
       assert {:noreply, ^state, 60_000} = Dispatcher.handle_info(msg, state)
     end
 
-    test "topic_closed returns noreply with timeout" do
-      state = base_state()
-      msg = {:topic_closed, "dispatcher:s1", :left}
-      assert {:noreply, ^state, 60_000} = Dispatcher.handle_info(msg, state)
+    test "the run's timeout counts from the first close, and a rejoin clears it" do
+      refused = {:topic_closed, "dispatcher:s1", {:failed_to_join, %{"reason" => "join crashed"}}}
+      closed_long_ago = System.monotonic_time(:millisecond) - 40_000
+
+      capture_io(fn ->
+        assert {:noreply, closed, left} = Dispatcher.handle_info(refused, base_state())
+        assert is_integer(closed.closed_since) and left <= 60_000
+
+        assert {:noreply, again, left} =
+                 Dispatcher.handle_info(refused, base_state(%{closed_since: closed_long_ago}))
+
+        assert again.closed_since == closed_long_ago
+        assert left <= 20_000
+
+        assert {:noreply, back, 60_000} =
+                 Dispatcher.handle_info({:joined, "dispatcher:s1"}, again)
+
+        assert back.closed_since == nil
+
+        managed = base_state(%{timeout_ms: :infinity, managed: true})
+        assert {:noreply, _, :infinity} = Dispatcher.handle_info(refused, managed)
+      end)
+    end
+
+    test "a dispatcher whose join keeps being refused still times out" do
+      state = base_state(%{client: DxCore.Agents.Test.MockWsClient.spawn_link(), timeout_ms: 300})
+
+      capture_io(fn ->
+        dispatcher = :proc_lib.spawn(fn -> :gen_server.enter_loop(Dispatcher, [], state, 300) end)
+        watch = Process.monitor(dispatcher)
+
+        # The client's rejoin backoff closes the channel again and again,
+        # more often than the timeout.
+        retries =
+          spawn_link(fn ->
+            Stream.repeatedly(fn ->
+              send(
+                dispatcher,
+                {:topic_closed, "dispatcher:s1", {:failed_to_join, %{"reason" => "join crashed"}}}
+              )
+
+              Process.sleep(50)
+            end)
+            |> Stream.run()
+          end)
+
+        assert_receive {:DOWN, ^watch, :process, ^dispatcher, {:shutdown, :timeout}}, 2_000
+        Process.unlink(retries)
+        Process.exit(retries, :kill)
+      end)
     end
 
     test "topic_closed with session_finished and no verdict fails" do

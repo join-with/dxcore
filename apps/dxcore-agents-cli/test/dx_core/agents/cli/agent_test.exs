@@ -331,10 +331,39 @@ defmodule DxCore.Agents.CLI.AgentTest do
       assert %{dropped | lost_at: nil} == state
     end
 
-    test "topic_closed returns noreply" do
+    test "a closed channel starts the lost clock, a second close keeps it, and a rejoin clears it" do
       state = base_state()
-      msg = {:topic_closed, "agent:s1", :left}
-      assert {:noreply, ^state} = Agent.handle_info(msg, state)
+
+      capture_io(fn ->
+        assert {:noreply, closed} =
+                 Agent.handle_info({:topic_closed, "agent:s1", {:error, %{}}}, state)
+
+        assert is_integer(closed.lost_at)
+        assert %{closed | lost_at: nil} == state
+
+        assert {:noreply, refused} =
+                 Agent.handle_info(
+                   {:topic_closed, "agent:s1", {:failed_to_join, %{"reason" => "join crashed"}}},
+                   closed
+                 )
+
+        assert refused.lost_at == closed.lost_at
+
+        assert {:noreply, back} = Agent.handle_info({:joined, "agent:s1"}, refused)
+        assert back.lost_at == nil
+      end)
+    end
+
+    # The client here is the test process: a check that acted would kill it.
+    test "a window check for an older clock or client changes nothing" do
+      state = base_state(%{lost_at: 5})
+
+      for msg <- [
+            {:topic_lost_timeout, state.ws_monitor, 4},
+            {:topic_lost_timeout, make_ref(), 5}
+          ] do
+        assert {:noreply, ^state} = Agent.handle_info(msg, state)
+      end
     end
 
     test "topic_closed with session_finished join rejection exits normally" do
@@ -719,6 +748,103 @@ defmodule DxCore.Agents.CLI.AgentTest do
         send(agent, {:joined, "agent:org:s1"})
         assert_receive {:ws_call, {:push_sync, "task_result", %{"exit_code" => 0}}}, 5_000
         assert_receive {:DOWN, ^watch, :process, ^agent, :normal}, 5_000
+      end)
+    end
+
+    # The connection stays up while the channel crashes and its rejoin is
+    # refused, so the client's own reconnect deadline never runs.
+    defp start_agent_on_live_connection(window_ms, extra \\ %{}) do
+      client = DxCore.Agents.Test.MockWsClient.spawn_link()
+      Process.unlink(client)
+      client_watch = Process.monitor(client)
+
+      {:ok, agent} =
+        GenServer.start(
+          Agent,
+          Map.merge(
+            %{
+              coordinator_url: "http://coordinator.invalid",
+              agent_id: "a1",
+              session_id: "s1",
+              token: "t",
+              work_dir: ".",
+              capabilities: %{"tags" => %{}},
+              command_template: nil,
+              org_slug: "org",
+              connect: fn -> {:ok, client} end,
+              reconnect_timeout_ms: window_ms
+            },
+            extra
+          )
+        )
+
+      on_exit(fn -> Process.exit(agent, :kill) end)
+      {agent, Process.monitor(agent), client, client_watch}
+    end
+
+    defp crash_channel_and_refuse_rejoin(agent) do
+      send(agent, {:topic_closed, "agent:org:s1", {:error, %{"reason" => "channel_crash"}}})
+
+      send(
+        agent,
+        {:topic_closed, "agent:org:s1", {:failed_to_join, %{"reason" => "join crashed"}}}
+      )
+    end
+
+    test "an idle agent whose crashed channel cannot rejoin exits after the reconnect window" do
+      capture_io(fn ->
+        {agent, watch, client, client_watch} = start_agent_on_live_connection(300)
+        send(agent, {:joined, "agent:org:s1"})
+        assert_receive {:ws_cast, {:push, "agent_ready", _}}
+
+        crash_channel_and_refuse_rejoin(agent)
+
+        refute_receive {:DOWN, ^watch, :process, ^agent, _}, 100
+
+        assert_receive {:DOWN, ^client_watch, :process, ^client, {:shutdown, :reconnect_timeout}},
+                       2_000
+
+        assert_receive {:DOWN, ^watch, :process, ^agent, :normal}, 2_000
+      end)
+    end
+
+    test "a channel rejoined inside the reconnect window keeps the agent, with its clock cleared" do
+      capture_io(fn ->
+        {agent, watch, _client, client_watch} = start_agent_on_live_connection(100)
+        send(agent, {:joined, "agent:org:s1"})
+        assert_receive {:ws_cast, {:push, "agent_ready", _}}
+
+        crash_channel_and_refuse_rejoin(agent)
+        send(agent, {:joined, "agent:org:s1"})
+        assert_receive {:ws_cast, {:push, "agent_ready", _}}
+        assert :sys.get_state(agent).lost_at == nil
+
+        # Past the window: the stale check finds the clock cleared.
+        refute_receive {:DOWN, ^client_watch, :process, _, _}, 300
+        refute_receive {:DOWN, ^watch, :process, ^agent, _}, 10
+      end)
+    end
+
+    test "a busy agent whose channel cannot rejoin keeps its task past the reconnect window" do
+      capture_io(fn ->
+        {agent, watch, client, client_watch} =
+          start_agent_on_live_connection(100, %{task_grace_ms: 5_000})
+
+        send(
+          agent,
+          {:channel_message, "agent:org:s1", "assign_task",
+           %{"task_id" => "t1", "run_id" => "r1", "command" => "sleep 5"}}
+        )
+
+        crash_channel_and_refuse_rejoin(agent)
+
+        assert_receive {:DOWN, ^client_watch, :process, ^client, {:shutdown, :reconnect_timeout}},
+                       2_000
+
+        state = :sys.get_state(agent)
+        assert {state.client, state.current_task_id} == {nil, "t1"}
+        assert Port.info(state.current_port) != nil
+        refute_receive {:DOWN, ^watch, :process, ^agent, _}, 10
       end)
     end
 

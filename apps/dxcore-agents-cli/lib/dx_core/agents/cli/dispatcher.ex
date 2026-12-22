@@ -57,6 +57,8 @@ defmodule DxCore.Agents.CLI.Dispatcher do
     :token,
     :result_file,
     :read_run,
+    # When the channel closed (monotonic ms), nil while joined.
+    :closed_since,
     # A deadline run: the coordinator owns its clock, verdict and end.
     managed: false,
     # How long after the hard stop the backstop first asks for the verdict.
@@ -346,6 +348,9 @@ defmodule DxCore.Agents.CLI.Dispatcher do
     {:noreply, state, state.timeout_ms}
   end
 
+  def handle_info({:joined, _topic} = joined, %{closed_since: since} = state) when since != nil,
+    do: handle_info(joined, %{state | closed_since: nil})
+
   # A dispatch that starts at its deadline submits nothing (the coordinator
   # refuses a past deadline): every task is left, and an unfinished gate is
   # not a failed one. The margin covers clock skew with the coordinator.
@@ -389,9 +394,13 @@ defmodule DxCore.Agents.CLI.Dispatcher do
     read_result(state, {:shutdown, :resume_refused})
   end
 
+  # The client retries a closed channel, and every retry closes it again: the
+  # run's timeout counts from the first close, so the retries can't reset it.
   def handle_info({:topic_closed, _topic, _reason}, state) do
     IO.puts("[dispatcher:#{state.session_id}] Channel closed, waiting for reconnect...")
-    {:noreply, state, state.timeout_ms}
+    now = System.monotonic_time(:millisecond)
+    state = %{state | closed_since: state.closed_since || now}
+    {:noreply, state, timeout_left(state, now)}
   end
 
   def handle_info(:timeout, state) do
@@ -539,6 +548,11 @@ defmodule DxCore.Agents.CLI.Dispatcher do
 
   # `:once` is a read after a rejoin; `:again` is the backstop timer, which
   # asks again until the run has a verdict.
+  # A managed run has no timeout of its own (`:infinity`).
+  defp timeout_left(%{timeout_ms: :infinity}, _now), do: :infinity
+
+  defp timeout_left(state, now), do: max(state.closed_since + state.timeout_ms - now, 0)
+
   defp poll_verdict(%{coordinator_run_id: nil} = state, _mode),
     do: {:noreply, state, state.timeout_ms}
 

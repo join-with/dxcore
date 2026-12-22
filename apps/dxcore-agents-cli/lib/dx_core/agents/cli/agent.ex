@@ -405,10 +405,32 @@ defmodule DxCore.Agents.CLI.Agent do
     {:stop, :normal, state}
   end
 
+  # A closed channel on a live connection is as lost as a dropped connection:
+  # it starts the same clock, and the window is checked by a timer, since the
+  # client's own reconnect deadline runs only while the connection is down.
   def handle_info({:topic_closed, _topic, _reason}, state) do
-    log(state, "Channel closed, waiting for reconnect...")
+    log(state, "Channel closed, waiting for rejoin...")
+    now = System.monotonic_time(:millisecond)
+    lost_at = state.lost_at || now
+    window_left = max(lost_at + state.reconnect_timeout_ms - now, 0)
+    Process.send_after(self(), {:topic_lost_timeout, state.ws_monitor, lost_at}, window_left)
+    {:noreply, %{state | lost_at: lost_at}}
+  end
+
+  # Still not rejoined at the end of the window: the client is stopped as if
+  # its reconnect had timed out, so the `:reconnect_timeout` clauses below
+  # decide what happens next (exit, or a running task's grace).
+  def handle_info(
+        {:topic_lost_timeout, ref, lost_at},
+        %{ws_monitor: ref, lost_at: lost_at, client: client} = state
+      )
+      when client != nil do
+    log(state, "Channel not rejoined within the reconnect window.")
+    Process.exit(client, {:shutdown, :reconnect_timeout})
     {:noreply, state}
   end
+
+  def handle_info({:topic_lost_timeout, _ref, _lost_at}, state), do: {:noreply, state}
 
   # Every failed reconnect attempt says so again; the first one starts the
   # clock a running task is stopped by.
@@ -538,7 +560,9 @@ defmodule DxCore.Agents.CLI.Agent do
       {:ok, client} ->
         Process.unlink(client)
         ws_monitor = Process.monitor(client)
-        {:noreply, %{state | client: client, ws_monitor: ws_monitor, lost_result: result}}
+        # The report connection gets a reconnect window of its own.
+        {:noreply,
+         %{state | client: client, ws_monitor: ws_monitor, lost_result: result, lost_at: nil}}
 
       error ->
         log(

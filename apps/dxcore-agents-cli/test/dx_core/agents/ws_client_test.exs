@@ -188,12 +188,32 @@ defmodule DxCore.Agents.WsClientTest do
                      500
     end
 
-    test "a refused join is not retried" do
-      topic = "dispatcher:org:run-1"
-      reason = {:failed_to_join, %{"reason" => "run_not_found"}}
+    test "a join that crashed or was refused for a passing reason is retried" do
+      topic = "agent:org:s1"
 
-      assert {:ok, _} = WsClient.handle_topic_close(topic, reason, closed_socket(topic))
-      assert_receive {:topic_closed, ^topic, ^reason}
+      for why <- ["join crashed", "unauthorized"] do
+        reason = {:failed_to_join, %{"reason" => why}}
+        assert {:ok, _} = WsClient.handle_topic_close(topic, reason, closed_socket(topic))
+        assert_receive {:topic_closed, ^topic, ^reason}
+
+        assert_receive {:__slipstream_command__,
+                        %Slipstream.Commands.JoinTopic{
+                          topic: ^topic,
+                          payload: %{"resume" => true}
+                        }},
+                       500
+      end
+    end
+
+    test "the coordinator's final refusals are not retried" do
+      topic = "dispatcher:org:run-1"
+
+      for why <- ["session_finished", "run_not_found", "invalid_join_params"] do
+        reason = {:failed_to_join, %{"reason" => why}}
+        assert {:ok, _} = WsClient.handle_topic_close(topic, reason, closed_socket(topic))
+        assert_receive {:topic_closed, ^topic, ^reason}
+      end
+
       refute_receive {:__slipstream_command__, %Slipstream.Commands.JoinTopic{}}, 100
     end
   end

@@ -171,9 +171,13 @@ defmodule DxCore.Agents.WsClient do
   end
 
   # A channel that crashed on the server (`phx_error`, reason `{:error, _}`)
-  # is rejoined, with backoff, on the same connection; the connection staying
-  # up means no reconnect would ever rejoin it. A refused join is the
-  # caller's to handle.
+  # or a join that failed (`"join crashed"`, `"unauthorized"` from a failed
+  # lookup) is rejoined, with backoff, on the same connection; the connection
+  # staying up means no reconnect would ever rejoin it. The coordinator's
+  # final refusals are the caller's to handle; the caller also bounds how
+  # long the retries go on.
+  @final_join_refusals ["session_finished", "run_not_found", "invalid_join_params"]
+
   @impl Slipstream
   def handle_topic_close(topic, reason, socket) do
     Logger.warning("[ws_client] Topic #{topic} closed: #{inspect(reason)}")
@@ -181,6 +185,8 @@ defmodule DxCore.Agents.WsClient do
 
     case reason do
       {:error, _payload} -> rejoin_topic(socket, topic)
+      {:failed_to_join, %{"reason" => r}} when r in @final_join_refusals -> {:ok, socket}
+      {:failed_to_join, _payload} -> rejoin_topic(socket, topic)
       _ -> {:ok, socket}
     end
   end
