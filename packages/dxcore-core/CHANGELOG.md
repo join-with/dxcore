@@ -1,5 +1,11 @@
 # @repo/dxcore-core
 
+## 0.16.3
+
+### Patch Changes
+
+- 36fdfbd: A run's scheduler loads its task graph and start order from the database on the node that runs it (the Scheduler's new `:graph_loader` option), so the child spec Horde keeps and replicates no longer carries them: about 1.2 MB less per active run of 1,500 tasks in each of Horde's copies (#23846).
+
 ## 0.16.2
 
 ### Patch Changes
