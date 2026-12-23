@@ -4,7 +4,7 @@ defmodule DxCore.Core.Scheduler do
 
   Tracks task states (pending/running/done/failed), assigns frontier
   tasks to agents, unblocks dependents on completion, and propagates
-  failure transitively. Pre-marks cache hits as done during init.
+  failure transitively. Pre-marks cache hits as done when it starts.
 
   Accepts a `plugin:` option implementing `DxCore.Core.SchedulerPlugin`
   to customize task selection and graph expansion.
@@ -116,9 +116,10 @@ defmodule DxCore.Core.Scheduler do
   # already moved.
   @default_lease_grace_ms 210_000
 
-  # Waits between attempts to load the run's state. They add up to 3.1 s,
-  # under GenServer.call's 5 s default, so a caller that arrives meanwhile
-  # waits instead of timing out.
+  # Waits between attempts to load the run's graph and state: one schedule
+  # for both loads, a retry of either using up the next wait. They add up to
+  # 3.1 s, under GenServer.call's 5 s default, so a caller that arrives
+  # meanwhile waits instead of timing out.
   @default_state_load_backoff_ms [100, 200, 400, 800, 1_600]
 
   # How long a call to a scheduler waits for its answer: GenServer.call's 5 s
@@ -143,7 +144,21 @@ defmodule DxCore.Core.Scheduler do
   Start the scheduler.
 
   Required options:
-  - `:graph` — `%TaskGraph{}` to schedule.
+  - exactly one of (an `ArgumentError` otherwise):
+    - `:graph` — `%TaskGraph{}` to schedule.
+    - `:graph_loader` — `{module, function, extra_args}` called as
+      `apply(module, function, [run_id | extra_args])` every time the
+      scheduler starts, before the `:state_loader`. It returns
+      `{:ok, %TaskGraph{}}`, or `{:ok, %TaskGraph{}, context}` whose map is
+      merged into `:context` (values derived from the graph), or
+      `{:error, reason}` for a failure a retry may fix, or `{:halt, reason}`
+      for one it cannot (no such run, a graph that does not parse). The graph
+      then stays out of the start options, so a supervisor that keeps and
+      replicates the child spec (Horde) does not copy it. A failed load is
+      retried after the waits in `:state_load_backoff_ms`, which the graph and
+      state loads share; when every attempt fails, or on a `{:halt, reason}`
+      at once, the scheduler stops with
+      `{:shutdown, {:graph_load_failed, reason}}`.
   - `:run_id` — DB run UUID.
   - `:session_id` — session identifier (used for Registry naming).
   - `:plugin` — module implementing `DxCore.Core.SchedulerPlugin`.
@@ -152,7 +167,7 @@ defmodule DxCore.Core.Scheduler do
   - `:context` (default `%{}`) — passed verbatim to plugin callbacks for tenant-scoped metadata.
   - `:failure_strategy` (default `:fail_fast`) — `:fail_fast` or `:continue_all`.
   - `:registry` (default `DxCore.Core.SchedulerRegistry`) — Registry used for `{:via, ...}` naming.
-  - `:skip_expand?` (default `false`) — when `true`, the scheduler trusts that `graph` was already
+  - `:skip_expand?` (default `false`) — when `true`, the scheduler trusts that the graph was already
     expanded by the caller (e.g. `submit_graph` running plugin.expand_graph/2 ahead of persistence).
     Skipping expansion is required during rehydration so the rebuilt scheduler operates on the
     same graph the original ran with.
@@ -179,7 +194,8 @@ defmodule DxCore.Core.Scheduler do
     over a `:rehydrate_from` entry for the same task, which only fills in
     tasks with no persisted result. A failed load (the loader raises,
     exits or returns another shape) is retried after each wait in
-    `:state_load_backoff_ms` (default #{inspect(@default_state_load_backoff_ms)});
+    `:state_load_backoff_ms` (default #{inspect(@default_state_load_backoff_ms)})
+    that a `:graph_loader`'s retries left;
     when every attempt fails the scheduler stops with
     `{:shutdown, {:state_load_failed, reason}}` instead of starting from the
     bare graph, which would hand finished tasks out again and reject the
@@ -191,7 +207,7 @@ defmodule DxCore.Core.Scheduler do
     released; one whose agent is back is checked again a window later.
   """
   def start_link(opts) do
-    graph = Keyword.fetch!(opts, :graph)
+    graph = graph_source!(Keyword.get(opts, :graph), Keyword.get(opts, :graph_loader))
     run_id = Keyword.fetch!(opts, :run_id)
     session_id = Keyword.fetch!(opts, :session_id)
     plugin = Keyword.fetch!(opts, :plugin)
@@ -237,6 +253,28 @@ defmodule DxCore.Core.Scheduler do
       name: name
     )
   end
+
+  defp graph_source!(%TaskGraph{} = graph, nil), do: {:graph, graph}
+
+  defp graph_source!(nil, {module, function, args} = loader)
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: {:loader, loader}
+
+  defp graph_source!(nil, nil),
+    do: raise(ArgumentError, "Scheduler needs one of :graph or :graph_loader, got neither")
+
+  defp graph_source!(graph, nil),
+    do: raise(ArgumentError, ":graph must be a %DxCore.Core.TaskGraph{}, got: #{inspect(graph)}")
+
+  defp graph_source!(nil, loader),
+    do:
+      raise(
+        ArgumentError,
+        ":graph_loader must be {module, function, extra_args}, got: #{inspect(loader)}"
+      )
+
+  defp graph_source!(_graph, _loader),
+    do: raise(ArgumentError, "Scheduler takes one of :graph or :graph_loader, got both")
 
   @doc """
   Look up the pid of a scheduler registered under `{org_id, session_id, run_id}`,
@@ -371,23 +409,15 @@ defmodule DxCore.Core.Scheduler do
 
   @impl true
   def init(
-        {%TaskGraph{} = graph, run_id, session_id, plugin, context, failure_strategy,
-         skip_expand?, rehydrate_from, restore}
+        {graph_source, run_id, session_id, plugin, context, failure_strategy, skip_expand?,
+         rehydrate_from, restore}
       ) do
-    # Let the plugin expand the graph before scheduling, unless caller already did so
-    graph =
-      if skip_expand? do
-        graph
-      else
-        plugin.expand_graph(graph, context)
-      end
-
     state = %{
       run_id: run_id,
       session_id: session_id,
       plugin: plugin,
       context: context,
-      tasks: build_initial_tasks(graph, run_id),
+      tasks: %{},
       agents: %{},
       frontier: MapSet.new(),
       failure_strategy: failure_strategy,
@@ -417,17 +447,50 @@ defmodule DxCore.Core.Scheduler do
       agent_seen: false
     }
 
-    # The persisted state is loaded in handle_continue, which runs before any
-    # message is handled, so a supervisor starting many schedulers at once
-    # (Horde moving a drained node's runs) is not held up by the queries.
-    {:ok, state,
-     {:continue, {:restore, rehydrate_from, restore.state_loader, restore.state_load_backoff_ms}}}
+    case graph_source do
+      {:graph, graph} ->
+        state = with_graph(state, graph, skip_expand?)
+
+        # The persisted state is loaded in handle_continue, which runs before any
+        # message is handled, so a supervisor starting many schedulers at once
+        # (Horde moving a drained node's runs) is not held up by the queries.
+        {:ok, state,
+         {:continue,
+          {:restore, rehydrate_from, restore.state_loader, restore.state_load_backoff_ms}}}
+
+      {:loader, graph_loader} ->
+        {:ok, state,
+         {:continue,
+          {:load_graph, graph_loader, skip_expand?, rehydrate_from, restore.state_loader,
+           restore.state_load_backoff_ms}}}
+    end
+  end
+
+  # Expands the graph with the plugin unless the caller already did.
+  defp with_graph(state, graph, skip_expand?) do
+    graph = if skip_expand?, do: graph, else: state.plugin.expand_graph(graph, state.context)
+    %{state | tasks: build_initial_tasks(graph, state.run_id)}
   end
 
   @impl true
+  def handle_continue(
+        {:load_graph, graph_loader, skip_expand?, rehydrate_from, state_loader, backoff_ms},
+        state
+      ) do
+    load = &load_graph(graph_loader, &1, state, skip_expand?)
+
+    case load_retrying(:graph, load, state.run_id, backoff_ms) do
+      {:ok, state, backoff_left} ->
+        handle_continue({:restore, rehydrate_from, state_loader, backoff_left}, state)
+
+      {:error, reason} ->
+        {:stop, {:shutdown, {:graph_load_failed, reason}}, state}
+    end
+  end
+
   def handle_continue({:restore, rehydrate_from, state_loader, backoff_ms}, state) do
-    case load_state_retrying(state_loader, state.run_id, backoff_ms) do
-      {:ok, loaded} ->
+    case load_retrying(:state, &load_state(state_loader, &1), state.run_id, backoff_ms) do
+      {:ok, loaded, _backoff_left} ->
         restore_loaded(state, loaded, rehydrate_from)
 
       {:error, reason} ->
@@ -1122,15 +1185,21 @@ defmodule DxCore.Core.Scheduler do
     :ok
   end
 
-  # Loads the run's persisted progress, retrying a failure after each wait
-  # in `backoff_ms`. Every failed attempt is logged and counted.
-  defp load_state_retrying(loader, run_id, backoff_ms) do
-    case load_state(loader, run_id) do
+  # Loads the run's graph (`:graph`) or persisted progress (`:state`) with
+  # `load`, retrying a failure after each wait in `backoff_ms`, and returns
+  # the waits it did not use. A `{:halt, reason}` failure is not retried.
+  # Every failed attempt is logged and counted.
+  defp load_retrying(what, load, run_id, backoff_ms) do
+    case load.(run_id) do
       {:ok, loaded} ->
-        {:ok, loaded}
+        {:ok, loaded, backoff_ms}
+
+      {:halt, reason} ->
+        load_failed(what, run_id, reason, [])
+        {:error, reason}
 
       {:error, reason} ->
-        state_load_failed(run_id, reason, backoff_ms)
+        load_failed(what, run_id, reason, backoff_ms)
 
         case backoff_ms do
           [] ->
@@ -1138,9 +1207,33 @@ defmodule DxCore.Core.Scheduler do
 
           [wait | rest] ->
             Process.sleep(wait)
-            load_state_retrying(loader, run_id, rest)
+            load_retrying(what, load, run_id, rest)
         end
     end
+  end
+
+  # The loaded graph, expanded unless `skip_expand?`, becomes `state`'s tasks;
+  # a context map the loader returns with it is merged into `state.context`.
+  defp load_graph({module, function, args}, run_id, state, skip_expand?) do
+    case apply(module, function, [run_id | args]) do
+      {:ok, %TaskGraph{} = graph} ->
+        {:ok, with_graph(state, graph, skip_expand?)}
+
+      {:ok, %TaskGraph{} = graph, %{} = context_extra} ->
+        state = %{state | context: Map.merge(state.context, context_extra)}
+        {:ok, with_graph(state, graph, skip_expand?)}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      {:halt, reason} ->
+        {:halt, reason}
+
+      other ->
+        {:error, {:bad_return, other}}
+    end
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   defp load_state(nil, _run_id), do: {:ok, %{results: [], leases: []}}
@@ -1161,14 +1254,16 @@ defmodule DxCore.Core.Scheduler do
 
   defp load_state(loader, _run_id), do: {:error, {:bad_loader, loader}}
 
-  defp state_load_failed(run_id, reason, backoff_ms) do
+  defp load_failed(what, run_id, reason, backoff_ms) do
     next = if backoff_ms == [], do: "giving up", else: "retrying in #{hd(backoff_ms)} ms"
 
     Logger.error(
-      "Scheduler for run #{run_id} could not load its state (#{next}): #{inspect(reason)}"
+      "Scheduler for run #{run_id} could not load its #{what} (#{next}): #{inspect(reason)}"
     )
 
-    :telemetry.execute([:dxcore, :scheduler, :state_load_failed], %{count: 1}, %{
+    event = if what == :graph, do: :graph_load_failed, else: :state_load_failed
+
+    :telemetry.execute([:dxcore, :scheduler, event], %{count: 1}, %{
       run_id: run_id,
       final: backoff_ms == []
     })

@@ -19,6 +19,29 @@ defmodule DxCore.Core.Scheduler.RestoreTest do
     def bad_shape(_run_id), do: {:ok, %{results: :nope}}
     def garbage_results(_run_id), do: {:ok, %{results: [:not_a_result], leases: []}}
     def raises(_run_id), do: raise(__MODULE__.NeverNamedError)
+    def error(_run_id), do: {:error, :not_found}
+
+    # Graph loaders: `graph` counts its calls on `counter` (an :atomics ref).
+    def graph(_run_id, counter, graph) do
+      :atomics.add(counter, 1, 1)
+      {:ok, graph}
+    end
+
+    def graph_with_context(_run_id, graph, context), do: {:ok, graph, context}
+
+    def flaky_graph(_run_id, counter, failures, graph) do
+      if :atomics.add_get(counter, 1, 1) <= failures,
+        do: raise(__MODULE__.NeverNamedError, "connection not available"),
+        else: {:ok, graph}
+    end
+
+    def halts(_run_id, counter) do
+      :atomics.add(counter, 1, 1)
+      {:halt, :gone}
+    end
+
+    # Reads what a test "persisted" under `key`, like a database would.
+    def persisted(_run_id, key), do: {:ok, :persistent_term.get(key)}
 
     # Fails the first `failures` calls (a database that is briefly away),
     # then returns `state`. `counter` is an :atomics ref counting calls.
@@ -100,7 +123,7 @@ defmodule DxCore.Core.Scheduler.RestoreTest do
     }
   end
 
-  defp start(opts) do
+  defp start_opts(opts) do
     defaults = [
       graph: graph(),
       run_id: "run-#{System.unique_integer([:positive])}",
@@ -110,7 +133,11 @@ defmodule DxCore.Core.Scheduler.RestoreTest do
       context: %{test_pid: self()}
     ]
 
-    {:ok, pid} = Scheduler.start_link(Keyword.merge(defaults, opts))
+    Keyword.merge(defaults, opts)
+  end
+
+  defp start(opts) do
+    {:ok, pid} = Scheduler.start_link(start_opts(opts))
     pid
   end
 
@@ -224,6 +251,167 @@ defmodule DxCore.Core.Scheduler.RestoreTest do
 
     test "is restarted only on a crash, so a scheduler that gives up does not crash-loop" do
       assert %{restart: :transient} = Scheduler.child_spec(graph: graph())
+    end
+  end
+
+  describe ":graph_loader" do
+    defp graph_loader(counter \\ :atomics.new(1, [])), do: {Loader, :graph, [counter, graph()]}
+
+    defp graph_opts, do: Keyword.delete(start_opts([]), :graph)
+
+    test "schedules the loaded graph as it would the same graph passed in" do
+      from_graph = start(state_loader: loader([done("a", "agent-1")], []))
+
+      from_loader =
+        start(
+          graph: nil,
+          graph_loader: graph_loader(),
+          state_loader: loader([done("a", "agent-1")], [])
+        )
+
+      a = Scheduler.status(from_graph)
+      b = Scheduler.status(from_loader)
+      assert Map.keys(b.tasks) == ["a", "b", "c"]
+
+      assert Map.new(b.tasks, fn {id, t} -> {id, t.status} end) ==
+               %{"a" => :done, "b" => :pending, "c" => :pending}
+
+      # Run ids and ready times differ between the two runs; the rest matches.
+      comparable = fn tasks ->
+        Map.new(tasks, fn {id, t} -> {id, %{t | run_id: nil, ready_at: nil}} end)
+      end
+
+      assert comparable.(b.tasks) == comparable.(a.tasks)
+
+      assert b.frontier == a.frontier
+      assert {:ok, %{task_id: "b"}} = Scheduler.request_task(from_loader, "agent-2")
+      assert {:ok, :running} = Scheduler.report_result(from_loader, "b", "agent-2", :success)
+    end
+
+    test "merges the context the loader returns with the graph" do
+      pid =
+        start(
+          graph: nil,
+          graph_loader: {Loader, :graph_with_context, [graph(), %{test_pid: self()}]},
+          context: %{}
+        )
+
+      {:ok, _} = Scheduler.request_task(pid, "agent-7", %AgentInfo{agent_id: "agent-7"})
+      assert_receive {:assigned, "a", "agent-7", "agent-7"}
+    end
+
+    test "a load that keeps failing stops the scheduler with :graph_load_failed" do
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach(
+        "graph-load-test-#{inspect(ref)}",
+        [:dxcore, :scheduler, :graph_load_failed],
+        fn _event, _measure, meta, _ -> send(test_pid, {:graph_load_failed, meta}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach("graph-load-test-#{inspect(ref)}") end)
+      Process.flag(:trap_exit, true)
+
+      for loader <- [{Loader, :raises, []}, {Loader, :error, []}, {Loader, :bad_shape, []}] do
+        run_id = "run-#{System.unique_integer([:positive])}"
+
+        pid =
+          start(run_id: run_id, graph: nil, graph_loader: loader, state_load_backoff_ms: [10])
+
+        assert_receive {:EXIT, ^pid, {:shutdown, {:graph_load_failed, _reason}}}, 1_000
+        assert_received {:graph_load_failed, %{run_id: ^run_id, final: false}}
+        assert_received {:graph_load_failed, %{run_id: ^run_id, final: true}}
+      end
+    end
+
+    test "a {:halt, reason} stops the scheduler at once, without a retry" do
+      counter = :atomics.new(1, [])
+      Process.flag(:trap_exit, true)
+
+      pid =
+        start(
+          graph: nil,
+          graph_loader: {Loader, :halts, [counter]},
+          state_load_backoff_ms: [10, 10, 10]
+        )
+
+      assert_receive {:EXIT, ^pid, {:shutdown, {:graph_load_failed, :gone}}}, 1_000
+      assert :atomics.get(counter, 1) == 1
+    end
+
+    test "the graph and state loads share one retry schedule" do
+      graph_calls = :atomics.new(1, [])
+      state_calls = :atomics.new(1, [])
+      Process.flag(:trap_exit, true)
+
+      # 3 waits in all: the graph load's 2 retries use 2, so the state load,
+      # failing twice, has 1 retry left and gives up.
+      pid =
+        start(
+          graph: nil,
+          graph_loader: {Loader, :flaky_graph, [graph_calls, 2, graph()]},
+          state_loader: {Loader, :flaky, [state_calls, 2, %{results: [], leases: []}]},
+          state_load_backoff_ms: [10, 10, 10]
+        )
+
+      assert_receive {:EXIT, ^pid, {:shutdown, {:state_load_failed, _}}}, 1_000
+      assert {:atomics.get(graph_calls, 1), :atomics.get(state_calls, 1)} == {3, 2}
+    end
+
+    test "needs exactly one of :graph and :graph_loader" do
+      opts = graph_opts()
+
+      assert_raise ArgumentError, ~r/got neither/, fn -> Scheduler.start_link(opts) end
+
+      assert_raise ArgumentError, ~r/got both/, fn ->
+        Scheduler.start_link([graph: graph(), graph_loader: graph_loader()] ++ opts)
+      end
+
+      assert_raise ArgumentError, ~r/:graph_loader must be/, fn ->
+        Scheduler.start_link([graph_loader: :not_an_mfa] ++ opts)
+      end
+    end
+
+    test "a scheduler its supervisor restarts reloads its graph and persisted state" do
+      counter = :atomics.new(1, [])
+      key = {__MODULE__, make_ref()}
+      :persistent_term.put(key, %{results: [], leases: []})
+      on_exit(fn -> :persistent_term.erase(key) end)
+
+      opts =
+        Keyword.merge(graph_opts(),
+          graph_loader: graph_loader(counter),
+          state_loader: {Loader, :persisted, [key]}
+        )
+
+      {:ok, sup} = Supervisor.start_link([{Scheduler, opts}], strategy: :one_for_one)
+      on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
+      [{_, pid, _, _}] = Supervisor.which_children(sup)
+
+      {:ok, %{task_id: "a"}} = Scheduler.request_task(pid, "agent-1")
+      {:ok, :running} = Scheduler.report_result(pid, "a", "agent-1", {:success, 0})
+      {:ok, %{task_id: "b"}} = Scheduler.request_task(pid, "agent-1")
+      # What the coordinator would have persisted by now.
+      :persistent_term.put(key, %{
+        results: [done("a", "agent-1")],
+        leases: [lease("b", "agent-1")]
+      })
+
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+
+      [{_, restarted, _, _}] = Supervisor.which_children(sup)
+      assert is_pid(restarted) and restarted != pid
+
+      status = Scheduler.status(restarted)
+      assert :atomics.get(counter, 1) == 2
+      assert status.tasks["a"].status == :done
+      assert %{status: :running, assigned_to: "agent-1"} = status.tasks["b"]
+      assert {:ok, %{task_id: "c"}} = Scheduler.request_task(restarted, "agent-2")
+      assert :no_task = Scheduler.request_task(restarted, "agent-3")
     end
   end
 
