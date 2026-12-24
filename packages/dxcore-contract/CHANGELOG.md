@@ -1,5 +1,11 @@
 # @repo/dxcore-contract
 
+## 0.3.2
+
+### Patch Changes
+
+- 49d74bf: The deploy plan class `dxcore-ci-plan` keeps room for 2 jobs on the boxes, so CD Deploy and CD Dev plan at once even when CI fills every box. PR previews get their own class, `dxcore-ci-preview` (the plan class's size and workspace volume, no kept room, priced 0), so they never use that room. A lease within its own class's kept room no longer keeps another class's kept room, so deploy agents and the first 2 plan jobs never block each other; a lease past its own reserve still keeps the others'.
+
 ## 0.3.1
 
 ### Patch Changes

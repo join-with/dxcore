@@ -1,5 +1,12 @@
 # @repo/dxcore-agents-cli
 
+## 0.12.3
+
+### Patch Changes
+
+- Updated dependencies [49d74bf]
+  - @repo/dxcore-contract@0.3.2
+
 ## 0.12.2
 
 ### Patch Changes
