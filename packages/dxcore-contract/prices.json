@@ -28,6 +28,7 @@
     { "label": "dxcore-ci-small", "micros": 0, "source": "dxcore_ci" },
     { "label": "dxcore-ci-seed", "micros": 0, "source": "dxcore_ci" },
     { "label": "dxcore-ci-plan", "micros": 0, "source": "dxcore_ci" },
+    { "label": "dxcore-ci-preview", "micros": 0, "source": "dxcore_ci" },
     { "label": "dxcore-ci-wait", "micros": 0, "source": "dxcore_ci" },
     { "label": "dxcore-ci-release", "micros": 0, "source": "dxcore_ci" },
     { "label": "ubicloud-vm-standard-2", "micros": 1040, "source": "ubicloud" },
